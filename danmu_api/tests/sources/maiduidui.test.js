@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { Globals } from '../../configs/globals.js';
-import MaiduiduiSource from '../../sources/maiduidui.js';
+import MaiduiduiSource, { SEARCH_EMPTY_RETRY_DELAYS_MS } from '../../sources/maiduidui.js';
 import { mockJsonResponse, resetSearchState, withMockFetch } from '../helpers/context.js';
 
 const searchUrl = 'https://www.mddcloud.com.cn/oweApi/search/searchAllResultNew';
@@ -68,7 +68,11 @@ test('maiduidui searches the web endpoint and maps item vodType rather than oute
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, searchUrl);
   assert.equal(calls[0].options.method, 'POST');
-  assert.deepEqual(calls[0].options.headers, { 'Content-Type': 'application/json' });
+  assert.equal(calls[0].options.headers['Content-Type'], 'application/json');
+  assert.match(calls[0].options.headers['User-Agent'], /^Mozilla\/5\.0 /);
+  assert.equal(calls[0].options.headers['Origin'], 'https://www.mddcloud.com.cn');
+  assert.equal(calls[0].options.headers['Referer'], 'https://www.mddcloud.com.cn/search?q=%E5%AF%BB%E7%A7%A6%E8%AE%B0');
+  assert.equal(calls[0].options.headers['Cache-Control'], 'no-cache');
   assert.deepEqual(JSON.parse(calls[0].options.body), source.getWebSearchPayload('寻秦记'));
   assert.deepEqual(results, [
     { name: '寻秦记(粤)', type: '剧集', year: '2001', img: 'https://example.test/cover.jpg', url: 'series' },
@@ -82,8 +86,8 @@ test('maiduidui distinguishes empty searches from business errors and malformed 
   context.mock.method(console, 'error', () => {});
   const source = new MaiduiduiSource();
   const cases = [
-    { body: { msgType: 0, data: { searchResultList: [] } }, error: false, requests: 2 },
-    { body: { msgType: 0, data: { searchResultList: [{ resultData: [] }] } }, error: false, requests: 1 },
+    { body: { msgType: 0, data: { searchResultList: [] } }, error: false, requests: SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1 },
+    { body: { msgType: 0, data: { searchResultList: [{ resultData: [] }] } }, error: false, requests: SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1 },
     { body: { msgType: 1011, status: true, msg: '签名错误！', data: { searchResultList: [] } }, error: /1011.*签名错误/, requests: 1 },
     { body: { status: true, data: { searchResultList: [] } }, error: /msgType/, requests: 1 },
     { body: { msgType: 0, data: null }, error: /searchResultList/, requests: 1 },
@@ -129,15 +133,35 @@ test('maiduidui retries transient empty searches before returning no matches', a
 
   requests = 0;
   logStart = Globals.logBuffer.length;
+  const recoveredAfterDegrade = await withMockFetch(async () => {
+    requests++;
+    if (requests <= 3) {
+      return mockJsonResponse({ msgType: 0, data: { searchResultList: [] } }, searchUrl);
+    }
+    return mockJsonResponse({ msgType: 0, data: { searchResultList: [
+      { type: 3, resultData: [{ name: '寻秦记(粤)', uuid: 'series', vodType: 0 }] },
+    ] } }, searchUrl);
+  }, () => source.search('寻秦记'));
+  assert.equal(requests, 4);
+  assert.equal(recoveredAfterDegrade.length, 1);
+  assert.match(
+    Globals.logBuffer.slice(logStart).map(entry => entry.message).join('\n'),
+    /搜索找到 1 个有效结果（空结果重试 3 次后恢复）/,
+  );
+
+  requests = 0;
+  logStart = Globals.logBuffer.length;
   const finalResults = await withMockFetch(async () => {
     requests++;
     return mockJsonResponse({ msgType: 0, data: { searchResultList: [] } }, searchUrl);
   }, () => source.search('寻秦记'));
   assert.deepEqual(finalResults, []);
-  assert.equal(requests, 2);
+  assert.equal(requests, SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1);
   const emptyLogs = Globals.logBuffer.slice(logStart).map(entry => entry.message);
-  assert.match(emptyLogs.join('\n'), /上游搜索返回空 searchResultList，重试一次/);
-  assert.match(emptyLogs.join('\n'), /上游搜索返回空 searchResultList \(HTTP 200, msgType=0\)/);
+  SEARCH_EMPTY_RETRY_DELAYS_MS.forEach((delay, index) => {
+    assert.match(emptyLogs.join('\n'), new RegExp(`上游搜索返回空 searchResultList（第 ${index + 1}/${SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1} 次），${delay}ms 后重试`));
+  });
+  assert.match(emptyLogs.join('\n'), new RegExp(`上游搜索连续 ${SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1} 次返回空 searchResultList \\(HTTP 200, msgType=0\\)`));
 });
 
 test('maiduidui web search feeds existing APP detail and barrage requests without changing their signatures', async context => {

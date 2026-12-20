@@ -2,7 +2,8 @@ import BaseSource from './base.js';
 import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { httpGet, httpGetWithStreamCheck } from "../utils/http-util.js";
-import { parseDanmakuBase64, md5, convertToAsciiSum, decodeHtmlEntities } from "../utils/codec-util.js";
+import { parseDanmakuBase64, base64ToBytes, md5, convertToAsciiSum, decodeHtmlEntities } from "../utils/codec-util.js";
+import { importSourceDanAny } from "../utils/dan-any.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { titleMatches, titleDecisionMeta, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle, withDubVersionLabel, stripDubVersionLabel, normalizeTitleForMatch, formatDubVersionTitle } from "../utils/common-util.js";
@@ -40,6 +41,20 @@ export default class BilibiliSource extends BaseSource {
   // 解析 b23.tv 短链接
   async resolveB23Link(shortUrl) {
     let timeoutId;
+    // b23.tv 解析的入参与跳转目标都限定 B 站域名族，防止短链接被用作内网跳板
+    const isBilibiliHost = (u) => {
+      try {
+        const host = new URL(u).hostname.toLowerCase();
+        return host === 'b23.tv' || host === 'bilibili.com'
+          || host.endsWith('.b23.tv') || host.endsWith('.bilibili.com');
+      } catch {
+        return false;
+      }
+    };
+    if (!isBilibiliHost(shortUrl)) {
+      log("error", `[bilibili] b23.tv 解析入参不是 B 站域名，已拒绝: ${shortUrl}`);
+      return shortUrl;
+    }
     try {
       log("info", `[bilibili] 正在解析 b23.tv 短链接: ${shortUrl}`);
 
@@ -75,6 +90,10 @@ export default class BilibiliSource extends BaseSource {
       }
       const finalUrl = location ? new URL(location, shortUrl).toString() : responseUrl;
       if (finalUrl && finalUrl !== shortUrl) {
+        if (!isBilibiliHost(finalUrl)) {
+          log("error", `[bilibili] b23.tv 跳转目标不是 B 站域名，已拒绝: ${finalUrl}`);
+          return shortUrl;
+        }
         log("info", `[bilibili] b23.tv 短链接已解析为: ${finalUrl}`);
         return finalUrl;
       }
@@ -1194,7 +1213,25 @@ export default class BilibiliSource extends BaseSource {
       // 处理响应数据并返回 contents 格式的弹幕
       let contents = [];
       if (response && response.data) {
-        contents = parseDanmakuBase64(response.data);
+        let parsed = null;
+        try {
+          parsed = await importSourceDanAny('dan_any.adapter.bili-pb', base64ToBytes(response.data), {
+            extractLikes: true,
+            preserveGradient: true,
+            rawRecordMapper: ({ record, positionMs, mode, color, text, like, colorV2 }) => ({
+              id: record.id,
+              progress: positionMs,
+              mode,
+              color,
+              content: text,
+              like_num: like ?? 0,
+              ...(colorV2 ? { color_v2: colorV2 } : {}),
+            }),
+          });
+        } catch (error) {
+          log("warn", `[bilibili] dan-any bili-pb 解析失败，回退内置解析: ${error?.message || error}`);
+        }
+        contents = parsed ?? parseDanmakuBase64(response.data);
       }
 
       // 读取 URL Hash 中注入的元数据，就地执行区间截取与无缝时间轴拼接
