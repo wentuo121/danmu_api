@@ -12,6 +12,9 @@ import { addFavorite, removeFavorite, saveFavorites } from '../../utils/favorite
 import { Globals, globals } from '../../configs/globals.js';
 import { normalizeTitleForMatch } from '../../utils/common-util.js';
 import { getSourceByKey } from '../../sources/registry.js';
+import OtherSource from '../../sources/other.js';
+import { handleClearCache } from '../../apis/system-api.js';
+import { getCommentCacheEpoch } from '../../utils/cache-util.js';
 import { urlPrefix, withMockFetch } from '../helpers/context.js';
 import { Segment } from '../../models/dandan-model.js';
 
@@ -67,6 +70,23 @@ test('PARSE TitleSeasonEpisode', async () => {
 
     ({title, season, episode} = await extractTitleSeasonEpisode("进击的巨人 S0E02"));
     assert(title === "进击的巨人" && season === 0 && episode === 2, `Expected S0E02 special parsing`);
+  });
+test('PARSE TitleSeasonEpisode accepts closing parentheses directly before SxxExx', async () => {
+    for (const [fileName, expected] of [
+      ['新聊斋(2026)S01E01', { title: '新聊斋', season: 1, episode: 1, year: 2026, legacyRequestTitle: '新聊斋(2026)' }],
+      ['新聊斋（2026）S01E01', { title: '新聊斋', season: 1, episode: 1, year: 2026, legacyRequestTitle: '新聊斋（2026）' }],
+      ['凡人修仙传(2020)S01E205', { title: '凡人修仙传', season: 1, episode: 205, year: 2020, legacyRequestTitle: '凡人修仙传(2020)' }],
+      ['Doctor X:白色黑手党时代(2026)S01E11', { title: 'Doctor X:白色黑手党时代', season: 1, episode: 11, year: 2026, legacyRequestTitle: 'Doctor X:白色黑手党时代(2026)' }],
+      ['Show(US)S01E01', { title: 'Show(US)', season: 1, episode: 1, year: undefined, legacyRequestTitle: undefined }]
+    ]) {
+      const parsed = await extractTitleSeasonEpisode(fileName);
+      assert.equal(parsed.title, expected.title, fileName);
+      assert.equal(parsed.requestTitle, expected.title, fileName);
+      assert.equal(parsed.season, expected.season, fileName);
+      assert.equal(parsed.episode, expected.episode, fileName);
+      assert.equal(parsed.year, expected.year, fileName);
+      assert.equal(parsed.legacyRequestTitle, expected.legacyRequestTitle, fileName);
+    }
   });
 test('season matching unifies traditional and simplified titles', () => {
   const queryTitle = '无职转生 ～到了异世界就拿出真本事～';
@@ -736,6 +756,59 @@ test('getSegmentComment 按 URL 解析拒绝内网分段地址，custom/local �
     assert.equal(body.count, 1, `${type} 分片弹幕应正常返回`);
     assert.equal(body.comments[0].m, marker);
   }
+});
+
+test('同一 URL 的不同分片范围使用独立缓存', async context => {
+  Globals.init({ LOG_LEVEL: 'error', COMMENT_CACHE_MIN_COUNT: '0' });
+  Globals.commentCache = new Map();
+  const custom = getSourceByKey('custom');
+  let fetchCount = 0;
+  context.mock.method(custom, 'getEpisodeSegmentDanmu', async segment => {
+    fetchCount += 1;
+    return [{ p: '1,1,16777215', m: `segment-${segment.segment_start}` }];
+  });
+
+  const first = Segment.fromJson({ type: 'custom', url: 'shared-episode-id', segment_start: 0, segment_end: 60000 });
+  const second = Segment.fromJson({ type: 'custom', url: 'shared-episode-id', segment_start: 60000, segment_end: 120000 });
+  const firstBody = await (await getSegmentComment(first, 'json')).json();
+  const secondBody = await (await getSegmentComment(second, 'json')).json();
+
+  assert.equal(firstBody.comments[0].m, 'segment-0');
+  assert.equal(secondBody.comments[0].m, 'segment-60000');
+  assert.equal(fetchCount, 2);
+  await getSegmentComment(first, 'json');
+  assert.equal(fetchCount, 2, '相同分片应继续命中自身缓存');
+});
+
+test('清理弹幕缓存后，在途请求不会回写旧缓存', async context => {
+  Globals.init({ LOG_LEVEL: 'error', DAN_ANY_MODE: 'lite', COMMENT_CACHE_MIN_COUNT: '0' });
+  Globals.commentCache = new Map();
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  let releaseFetch;
+  const fetchGate = new Promise(resolve => { releaseFetch = resolve; });
+  context.mock.method(OtherSource.prototype, 'getEpisodeDanmu', async () => {
+    markStarted();
+    await fetchGate;
+    return [{ p: '1,1,16777215', m: 'post-clear-response' }];
+  });
+
+  const url = 'https://example.test/cache-epoch';
+  const request = getCommentByUrl(url, 'json', false);
+  await started;
+  const epochBeforeClear = getCommentCacheEpoch();
+  const clearResponse = await handleClearCache(new Request('http://localhost/api/clear-cache', {
+    method: 'POST',
+    body: JSON.stringify({ items: ['commentCache'] }),
+    headers: { 'content-type': 'application/json' },
+  }));
+  assert.equal(clearResponse.status, 200);
+  assert.ok(getCommentCacheEpoch() > epochBeforeClear);
+
+  releaseFetch();
+  const response = await request;
+  assert.equal(response.status, 200);
+  assert.equal(Globals.commentCache.size, 0);
 });
 
 test('getComment 拒绝合并串中指向内网的 source:realId 目标', async () => {

@@ -1,7 +1,16 @@
 import { Envs } from './envs.js';
+import { configureDanAny } from '../utils/dan-any.js';
 import { describeConfigValue, recordConfigAccess, recordConfigEffect } from '../utils/pipeline-trace.js';
+import { detectRuntimePlatformProfile } from '../utils/http-shared-ssrf.js';
 
 const TRAILING_RELEASE_YEAR_PATTERN = /(?:\s*[（(]\s*(?:19|20)\d{2}\s*[)）]|\s*[\[［]\s*(?:19|20)\d{2}\s*[\]］]|\s*【\s*(?:19|20)\d{2}\s*】)\s*$/;
+
+// 本地部署平台：配置落本机、即时生效、无云部署 API（Node/Docker 与 Loon 插件）。
+// 新增本地类平台只改这里，system-api/favorite-api/UI 判断统一走此口径
+// （UI 静态 JS 无法 import，systemsettings.js 内有同名实现需同步）。
+export function isLocalDeployPlatform(platform = Globals.deployPlatform) {
+  return ['node', 'loon'].includes(String(platform || '').toLowerCase());
+}
 
 function stripTrailingReleaseYear(value) {
   return String(value || '').replace(TRAILING_RELEASE_YEAR_PATTERN, '').trim();
@@ -20,7 +29,7 @@ export const Globals = {
   accessedEnvVars: {},
 
   // 静态常量
-  VERSION: '1.22.4',
+  VERSION: '1.23.0',
   MAX_LOGS: 1000, // 日志存储，最多保存 1000 行
   MAX_RECORDS: 100, // 请求记录最大数量
 
@@ -62,6 +71,12 @@ export const Globals = {
   init(env = {}) {
     this.env = env;
     this.envs = Envs.load(this.env);
+    configureDanAny({
+      mode: this.envs.danAnyMode,
+      backend: this.envs.danAnyBackend,
+      nativeDowngrade: this.envs.danAnyNativeDowngrade,
+      exportEmbed: this.envs.danAnyExportEmbed,
+    });
     this.originalEnvVars = Object.fromEntries(Envs.getOriginalEnvVars());
     this.accessedEnvVars = Object.fromEntries(Envs.getAccessedEnvVars());
     return this.getConfig();
@@ -73,6 +88,12 @@ export const Globals = {
    */
   reInit() {
     this.envs = Envs.load(this.env);
+    configureDanAny({
+      mode: this.envs.danAnyMode,
+      backend: this.envs.danAnyBackend,
+      nativeDowngrade: this.envs.danAnyNativeDowngrade,
+      exportEmbed: this.envs.danAnyExportEmbed,
+    });
     this.originalEnvVars = Object.fromEntries(Envs.getOriginalEnvVars());
     this.accessedEnvVars = Object.fromEntries(Envs.getAccessedEnvVars());
     return this.getConfig();
@@ -120,6 +141,9 @@ export const Globals = {
       } else if (conf.startsWith('aiyifan@') && /(^|\.)(tripdata\.app|yfsp\.tv)$/.test(hostname)) {
          specificProxy = conf.substring(8);
          break;
+      } else if (conf.startsWith('dandan@') && /(^|\.)weeblify\.app$/.test(hostname)) {
+         specificProxy = conf.substring(7);
+         break;
       } else if (conf.startsWith('@') && !universalProxy) {
          universalProxy = conf.substring(1);
       } else if (/^https?:\/\//i.test(conf) && !forwardProxy) {
@@ -150,9 +174,15 @@ export const Globals = {
         return `${cleanProxy}/${targetUrl}`;
     }
 
-    // 3. 正向代理 (仅本地环境回退到 5321 中转)
+    // 3. 正向代理 (仅支持本地回环代理服务的环境回退到 5321 中转；Serverless/边缘容器无 5321 监听，保持直连)
     if (forwardProxy) {
-        return `http://127.0.0.1:5321/proxy?url=${encodeURIComponent(targetUrl)}`;
+        const procEnv = typeof process !== 'undefined' && process.env ? process.env : {};
+        const mergedEnv = this.env && typeof this.env === 'object' ? { ...procEnv, ...this.env } : procEnv;
+        const profile = detectRuntimePlatformProfile({ deployPlatform: this.deployPlatform, env: mergedEnv });
+        if (profile.supportsLoopbackProxy) {
+          return `http://127.0.0.1:5321/proxy?url=${encodeURIComponent(targetUrl)}`;
+        }
+        return targetUrl;
     }
 
     return targetUrl;

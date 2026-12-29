@@ -6,35 +6,43 @@ import { convertToAsciiSum, md5 } from "../utils/codec-util.js";
 import { hexToInt } from "../utils/danmu-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
+import { getDeviceIdentity, deviceIdentityReady, rotateDeviceIdentity } from "../utils/device-identity-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
+import { runChannelFallback } from '../utils/source-channels.js';
 
 const WEB_SEARCH_KEY = "8a4af424bd714be5b2baacbe3cf5bbbe0131effeb92e99356ef1662884558f28";
 // 上游会按 User-Agent 过滤网页搜索：不带浏览器 UA 时仍返回 msgType=0，但 searchResultList 恒为空。
-const WEB_SEARCH_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const WEB_SEARCH_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 const WEB_SEARCH_ORIGIN = "https://www.mddcloud.com.cn";
 
 const SEARCH_RETRY_STATUS_CODES = [500, 502, 503, 504];
-// 上游会在出口/时间窗内间歇性降级为 HTTP 200 + msgType=0 + 空 searchResultList，
-// 持续约数秒到十余秒后自行恢复。退避序列覆盖约 15s，兼顾首次响应速度与恢复概率。
-const SEARCH_EMPTY_RETRY_DELAYS_MS = [600, 1400, 3000, 5000, 5000];
+// 网页搜索接口按出口 IP 限流：请求稍密就返回 HTTP 403（无 body），冷却可达一分钟以上。
+// 403 后直接熔断 90 秒不再请求（继续敲门只会延长冷却），期间搜索直接返回空。
+const SEARCH_RATE_LIMIT_STATUS = 403;
+const WEB_SEARCH_COOLDOWN_MS = 90_000;
+// 成功响应后保持的最小请求间隔，避免连续搜索（Rex 多源/连续用例）把出口 IP 打进冷却
+const SEARCH_MIN_INTERVAL_MS = 1500;
+// 上游会在出口/时间窗内间歇性降级为 HTTP 200 + msgType=0 + 空 searchResultList。
+// 原生搜索已作为主通道，网页兜底仍保持有界重试：5 次请求覆盖约 16.5s 恢复窗口，
+// 首次间隔不少于 1s，避免短时间连续敲门放大限流。
+const SEARCH_EMPTY_RETRY_DELAYS_MS = [1000, 2500, 5000, 8000];
 // 单次搜索请求超时，避免退避重试期间被某个挂起连接拖住整个链路
 const SEARCH_REQUEST_TIMEOUT_MS = 8000;
 
-// App 协议常量（逆向自埋堆堆 Android 5.8.35，见 gl/d.java、vj/k.java）
-const APP_VERSION = "5.8.35";
+// App 协议常量（逆向自埋堆堆 Android 5.8.71，2026-12 最新版 APK 核对：
+// 域名/路径/MD5 签名串/privateKey 均未变，仅版本号与 UA 中的 SDK_INT 需同步升级）
+const APP_VERSION = "5.8.71";
 const APP_PRIVATE_KEY = "e1be6b4cf4021b3d181170d1879a530a9e4130b69032144d5568abfd6cd6c1c2";
 
 // deviceNum 是上游风控的唯一开关：
 //   - 旧固定号 853BDD7A1DC011F1C341455071C03AEB 已被拉黑，所有 mob 接口一律返回
 //     msgType=1001「不支持的资源」（HTTP 200，容易误判成接口下线）
-//   - 换成任意随机 32 位十六进制设备号，listVodSactions / vodBarrage396 立刻恢复 msgType=0
-// 进程内复用同一个随机设备号，进程重启后自动换新。
-let cachedDeviceNum = "";
-
-function getDeviceNum() {
-  if (cachedDeviceNum) return cachedDeviceNum;
-
+//   - 真机 deviceNum 是设备标识 MD5 后大写 32 位 hex，持久化存 prefs 终身不变
+//     （5.8.71 APK 核对）。这里每部署生成一份并落盘复用（见 device-identity-util，
+//     可用 MAIDUIDUI_DEVICE_FILE 指定路径），避免每次重启换号形成 churn 信号；
+//     被拉黑（msgType=1001）时才自动换号并落盘。落盘失败降级为进程内复用。
+function generateDeviceNum() {
   const bytes = new Uint8Array(16);
   const webCrypto = globalThis.crypto;
   if (webCrypto && typeof webCrypto.getRandomValues === "function") {
@@ -42,8 +50,39 @@ function getDeviceNum() {
   } else {
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
   }
-  cachedDeviceNum = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
-  return cachedDeviceNum;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function getDeviceIdentityEntry() {
+  return getDeviceIdentity("maiduidui", () => ({ deviceNum: generateDeviceNum() }), {
+    envVar: "MAIDUIDUI_DEVICE_FILE",
+    valueEnvVar: "MAIDUIDUI_DEVICE_IDENTITY",
+    validate: (saved) => /^[0-9A-F]{32}$/.test(String(saved.deviceNum || "")),
+  });
+}
+
+// 跨实例共享的“上次搜索结束时间”，同一进程内所有 maiduidui 实例串行节流
+let lastSearchFinishedAt = 0;
+// 网页搜索 403 熔断截止时间（模块级，IP 级冷却与实例无关）
+let webSearchCooldownUntil = 0;
+// 集列表缓存：vodUuid -> { timestamp, sactions }，集列表几乎不变，缓存 30 分钟
+const EPISODES_CACHE_TTL_MS = 30 * 60_000;
+const episodesCache = new Map();
+// 退避等待实现：测试可替换为立即返回，避免真实 sleep 拖慢用例
+let searchSleep = (milliseconds) => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+function setSearchSleep(sleepImpl) {
+  searchSleep = typeof sleepImpl === "function" ? sleepImpl : (milliseconds) => new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+function resetSearchThrottle() {
+  lastSearchFinishedAt = 0;
+  webSearchCooldownUntil = 0;
+  episodesCache.clear();
+}
+
+function getDeviceNum() {
+  return getDeviceIdentityEntry().deviceNum;
 }
 
 // =====================
@@ -55,7 +94,7 @@ class MaiduiduiSource extends BaseSource {
     
     this.domain = "https://mob.mddcloud.com.cn";
     this.headers = {
-      "user-agent": `Mdd/${APP_VERSION} (Android+32+)`,
+      "user-agent": `Mdd/${APP_VERSION} (Android+34+)`, // 5.8.71 真机 UA 为 Mdd/5.8.71 (Android+<SDK_INT>+)
       "Content-Type": "application/json",
       "version": APP_VERSION,
       "Referer": "mdd"
@@ -64,7 +103,10 @@ class MaiduiduiSource extends BaseSource {
 
   getPlayload(urlSuffix, dataBody) {
     const time = Date.now();
-    const queryStr = buildQueryString(dataBody, false);
+    // 5.8.71 APK 核对：签名 data 按 key 字母序拼接（现有调用方插入序恰与字母序相同，
+    // 改为字母序与真机一致且不破坏现有签名）
+    const sortedData = Object.fromEntries(Object.entries(dataBody).sort(([a], [b]) => a.localeCompare(b)));
+    const queryStr = buildQueryString(sortedData, false);
 
     const rawInput = (
       `os:Android|version:${APP_VERSION}|action:${urlSuffix}` +
@@ -109,16 +151,22 @@ class MaiduiduiSource extends BaseSource {
 
   getWebSearchPayload(keyword) {
     const time = Date.now();
+    const webToken = String(globals.maiduiduiWebToken || '').trim();
+    const raw = webToken
+      ? `webToken:${webToken}|time:${time}|privateKey:${WEB_SEARCH_KEY}|data:keyWord=${keyword}&`
+      : `time:${time}|privateKey:${WEB_SEARCH_KEY}|data:keyWord=${keyword}&`;
     return {
       time,
-      sign: md5(`time:${time}|privateKey:${WEB_SEARCH_KEY}|data:keyWord=${keyword}&`),
+      sign: md5(raw),
       data: { keyWord: keyword },
       reqEncrypt: 0,
       respEncrypt: 0,
+      ...(webToken ? { webToken } : {}),
     };
   }
 
   getWebSearchHeaders(keyword) {
+    const webToken = String(globals.maiduiduiWebToken || '').trim();
     return {
       "Accept": "application/json, text/plain, */*",
       "Accept-Language": "zh-CN,zh;q=0.9",
@@ -127,25 +175,124 @@ class MaiduiduiSource extends BaseSource {
       "Origin": WEB_SEARCH_ORIGIN,
       "Pragma": "no-cache",
       "Referer": `${WEB_SEARCH_ORIGIN}/search?q=${encodeURIComponent(keyword)}`,
-      "User-Agent": WEB_SEARCH_USER_AGENT
+      "sec-ch-ua": '"Not_A Brand";v="24", "Chromium";v="158", "Google Chrome";v="158"',
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": '"macOS"',
+      "User-Agent": WEB_SEARCH_USER_AGENT,
+      ...(webToken ? { "Cookie": `wtkofmdd=${webToken}` } : {}),
     };
+  }
+
+  // 把搜索条目（原生 vodList / 网页 resultData 同构）映射为统一 anime 结构：
+  // 按 vodType 数字过滤正剧/电影/综艺，materialName 是题材标签不作类型使用。
+  mapSearchItems(vodList, animes) {
+    for (const vodItem of Array.isArray(vodList) ? vodList : []) {
+      if (!vodItem?.name || !vodItem?.uuid) continue;
+      if (typeof vodItem.vodType !== "number"
+        && (typeof vodItem.vodType !== "string" || !vodItem.vodType.trim())) continue;
+      const vodType = Number(vodItem.vodType);
+      // 仅保留映射表中的正剧、电影和综艺；未收录的类型（如短视频/花絮 3）直接过滤。
+      if (!Number.isInteger(vodType) || !Object.prototype.hasOwnProperty.call(MaiduiduiSource.VOD_TYPE_MAP, vodType)) continue;
+      animes.push({
+        name: vodItem.name,
+        type: MaiduiduiSource.VOD_TYPE_MAP[vodType],
+        year: vodItem.yearName || null,
+        img: vodItem.downImage,
+        url: vodItem.uuid
+      });
+    }
+    return animes;
+  }
+
+  // App 接口统一 POST：等持久化设备身份加载完再发；msgType=1001（deviceNum 被拉黑）
+  // 时自动换号落盘并重试一次（只重试一次防 churn）。返回解析后的响应体，空响应返回 null。
+  async postApp(urlSuffix, dataBody, { retries } = {}) {
+    getDeviceIdentityEntry();
+    await deviceIdentityReady("maiduidui");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await httpPost(`${this.domain}${urlSuffix}`, JSON.stringify(this.getPlayload(urlSuffix, dataBody)), {
+        headers: this.headers,
+        ...(retries == null ? {} : { retries }),
+      });
+      if (!response || !response.data) return null;
+      const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+      if (Number(data?.msgType) === 1001 && attempt === 0) {
+        log("warn", `[maiduidui] ${urlSuffix} 返回 1001，deviceNum=…${getDeviceNum().slice(-4)} 疑似被拉黑，换新设备号重试一次`);
+        rotateDeviceIdentity("maiduidui");
+        await deviceIdentityReady("maiduidui");
+        continue;
+      }
+      return data;
+    }
+    return null;
+  }
+
+  // 原生搜索（5.8.71 APK 核对）：App 搜索走 mob 域 /searchApi/search/getAllSearchResult4820.action，
+  // data 只有一个 keyWord 字段、走现有 App 签名，不经过按 IP 限流的 www 网页搜索。
+  // 注意 /api/module/search.action 已被服务端退役（实测 msgType=1010「请升级到最新版本」），不要用。
+  // 未实测项：本机出口实测 msgType=0 但 data=[]（疑似境外 IP 降级），data 结构按 APK 模型解析：
+  // data 是 SearchResultModel 数组，每项含 vodList，VodItem 字段 name/uuid/vodType/downImage/yearName。
+  async searchNative(keyword) {
+    const urlSuffix = "/searchApi/search/getAllSearchResult4820.action";
+    const data = await this.postApp(urlSuffix, { keyWord: keyword });
+    if (!data) return null;
+    if (!this.assertAppResponse(data, urlSuffix)) return null;
+    if (!Array.isArray(data.data) || data.data.length === 0) return null;
+    const animes = [];
+    for (const group of Array.isArray(data.data) ? data.data : []) {
+      this.mapSearchItems(group?.vodList, animes);
+    }
+    return animes.length > 0 ? animes : null;
   }
 
   async search(keyword) {
     try {
-      const searchUrl = "https://www.mddcloud.com.cn/oweApi/search/searchAllResultNew";
+      const { result } = await runChannelFallback("maiduidui", {
+        app: () => this.searchNative(keyword),
+        web: () => this.searchWeb(keyword),
+      }, { label: `keyword=${keyword}`, throwOnError: true });
+      return result || [];
+    } catch (error) {
+      log("error", "[maiduidui] getMaiduiduiAnimes error:", {
+        message: error.message,
+        name: error.name,
+        stack: error.stack,
+      });
+      return [];
+    }
+  }
 
-      let data;
-      let requestCount = 0;
-      const maxAttempts = SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1;
+  async searchWeb(keyword) {
+    // 403 熔断期内直接返回空，不再请求网页搜索接口
+    if (Date.now() < webSearchCooldownUntil) {
+      log("info", `[maiduidui] 网页搜索处于 403 熔断期（剩余 ${Math.ceil((webSearchCooldownUntil - Date.now()) / 1000)}s），跳过请求`);
+      return null;
+    }
+    const searchUrl = "https://www.mddcloud.com.cn/oweApi/search/searchAllResultNew";
+
+    let data;
+    let requestCount = 0;
+    const maxAttempts = SEARCH_EMPTY_RETRY_DELAYS_MS.length + 1;
+    const throttleWaitMs = lastSearchFinishedAt + SEARCH_MIN_INTERVAL_MS - Date.now();
+    if (throttleWaitMs > 0) await searchSleep(throttleWaitMs);
+    try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        if (attempt > 0) await new Promise(resolve => setTimeout(resolve, SEARCH_EMPTY_RETRY_DELAYS_MS[attempt - 1]));
+        if (attempt > 0) await searchSleep(SEARCH_EMPTY_RETRY_DELAYS_MS[attempt - 1]);
 
         requestCount = attempt + 1;
-        const response = await httpPost(searchUrl, JSON.stringify(this.getWebSearchPayload(keyword)), {
-          headers: this.getWebSearchHeaders(keyword),
-          timeout: SEARCH_REQUEST_TIMEOUT_MS
-        });
+        let response;
+        try {
+          response = await httpPost(searchUrl, JSON.stringify(this.getWebSearchPayload(keyword)), {
+            headers: this.getWebSearchHeaders(keyword),
+            timeout: SEARCH_REQUEST_TIMEOUT_MS
+          });
+        } catch (error) {
+          const errorStatus = Number(error?.status ?? String(error?.message || "").match(/status:\s*(\d+)/)?.[1] ?? 0);
+          if (errorStatus !== SEARCH_RATE_LIMIT_STATUS) throw error;
+          // 403 是 IP 冷却：立即熔断 90 秒，不再重试敲门延长冷却
+          webSearchCooldownUntil = Date.now() + WEB_SEARCH_COOLDOWN_MS;
+          throw new Error(`搜索 HTTP ${SEARCH_RATE_LIMIT_STATUS}: 网页搜索接口按出口 IP 限流，已熔断 ${WEB_SEARCH_COOLDOWN_MS / 1000} 秒`);
+        }
 
         const status = Number(response?.statusCode ?? response?.status ?? 200);
         if (attempt === 0 && SEARCH_RETRY_STATUS_CODES.includes(status)) {
@@ -156,11 +303,14 @@ class MaiduiduiSource extends BaseSource {
 
         if (!response || !response.data) {
           log("info", "[maiduidui] 搜索响应为空");
-          return [];
+          return null;
         }
 
         data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
         if (data?.msgType !== 0) {
+          if (Number(data?.msgType) === 1011) {
+            log("warn", "[maiduidui] 网页搜索签名已失效 (msgType=1011)，请更新 WEB_SEARCH_KEY 或改用 app 通道");
+          }
           throw new Error(`搜索失败 (msgType=${data?.msgType}): ${data?.msg || "未知错误"}`);
         }
         if (!Array.isArray(data?.data?.searchResultList)) {
@@ -172,50 +322,27 @@ class MaiduiduiSource extends BaseSource {
         if (hasSearchItems) break;
 
         if (attempt === maxAttempts - 1) {
-          log("info", `[maiduidui] 上游搜索连续 ${maxAttempts} 次返回空 searchResultList (HTTP ${status}, msgType=0)`);
-          return [];
+          // 空结果的两种来源要能区分：关键词被改写（长度/编码异常）和上游按出口 IP 软性降级。
+          // 把关键词长度与响应字节数一起打出来，便于下次失败时直接判断属于哪一种。
+          const label = String(keyword ?? "");
+          const nonAscii = Array.from(label).filter(ch => ch.codePointAt(0) > 0x7f).length;
+          log("info", `[maiduidui] 上游搜索连续 ${maxAttempts} 次返回空 searchResultList (HTTP ${status}, msgType=0, keyword ${label.length} 字/非 ASCII ${nonAscii} 字, ${response?.bytes ?? "?"} bytes)，按风控软降级返回无响应`);
+          return null;
         }
         log("info", `[maiduidui] 上游搜索返回空 searchResultList（第 ${attempt + 1}/${maxAttempts} 次），${SEARCH_EMPTY_RETRY_DELAYS_MS[attempt]}ms 后重试`);
       }
-
-      const animes = [];
-      const typeList = data.data.searchResultList;
-      for (const typeItem of typeList) {
-        const vodList = Array.isArray(typeItem?.resultData) ? typeItem.resultData : [];
-        for (const vodItem of vodList) {
-          if (!vodItem?.name || !vodItem?.uuid) continue;
-
-          if (typeof vodItem.vodType !== "number"
-            && (typeof vodItem.vodType !== "string" || !vodItem.vodType.trim())) continue;
-          const vodType = Number(vodItem.vodType);
-          // 仅保留映射表中的正剧、电影和综艺；未收录的类型（如短视频/花絮 3）直接过滤。
-          if (!Number.isInteger(vodType) || !Object.prototype.hasOwnProperty.call(MaiduiduiSource.VOD_TYPE_MAP, vodType)) continue;
-
-          // materialName 是题材标签（如“警匪”“奇幻”），资源类型统一由 vodType 映射。
-          const typeName = MaiduiduiSource.VOD_TYPE_MAP[vodType];
-
-          animes.push({
-            name: vodItem.name,
-            type: typeName,
-            year: vodItem.yearName || null,
-            img: vodItem.downImage,
-            url: vodItem.uuid
-          });
-        }
-      }
-
-      const retryNote = requestCount > 1 ? `（空结果重试 ${requestCount - 1} 次后恢复）` : "";
-      log("info", `[maiduidui] 搜索找到 ${animes.length} 个有效结果${retryNote}`);
-      return animes;
-    } catch (error) {
-      // 捕获请求中的错误
-      log("error", "[maiduidui] getMaiduiduiAnimes error:", {
-        message: error.message,
-        name: error.name,
-        stack: error.stack,
-      });
-      return [];
+    } finally {
+      lastSearchFinishedAt = Date.now();
     }
+
+    const animes = [];
+    for (const typeItem of data.data.searchResultList) {
+      this.mapSearchItems(typeItem?.resultData, animes);
+    }
+
+    const retryNote = requestCount > 1 ? `（空结果重试 ${requestCount - 1} 次后恢复）` : "";
+    log("info", `[maiduidui] 搜索找到 ${animes.length} 个有效结果${retryNote}`);
+    return animes.length > 0 ? animes : null;
   }
 
   // 统一校验 App 接口返回：把上游风控/协议错误暴露成可读日志，避免静默当成「没数据」
@@ -223,47 +350,41 @@ class MaiduiduiSource extends BaseSource {
     const msgType = Number(data?.msgType);
     if (msgType === 0) return true;
     if (msgType === 1001) {
-      log("error", `[maiduidui] ${action} 返回 1001「不支持的资源」：deviceNum=…${getDeviceNum().slice(-4)} 大概率已被上游风控拉黑，重启服务会自动换一个随机设备号重试`);
+      log("error", `[maiduidui] ${action} 返回 1001「不支持的资源」：deviceNum=…${getDeviceNum().slice(-4)} 大概率已被上游风控拉黑（换号重试后仍失败）`);
     } else {
       log("warn", `[maiduidui] ${action} 调用失败 (msgType=${msgType}): ${data?.msg || "未知错误"}`);
     }
     return false;
   }
 
+  // 集列表原始数据（带 30 分钟缓存）：getDetail 与 getEpisodes 共用，避免重复打上游
+  async fetchSactions(vodUuid) {
+    const cached = episodesCache.get(vodUuid);
+    if (cached && Date.now() - cached.timestamp < EPISODES_CACHE_TTL_MS) return cached.sactions;
+    const urlSuffix = "/api/vod/listVodSactions.action";
+    const data = await this.postApp(urlSuffix, { "hasIntroduction": 0, "vodUuid": vodUuid });
+    if (!data) return null;
+    if (!this.assertAppResponse(data, urlSuffix)) return null;
+    const sactions = Array.isArray(data.data) ? data.data : [];
+    if (sactions.length > 0) episodesCache.set(vodUuid, { timestamp: Date.now(), sactions });
+    return sactions;
+  }
+
   async getDetail(id) {
     try {
       const idInfo = this.extractByRegex(id);
-      const uuid = idInfo.uuid;
-      const vodUuid = idInfo.vodUuid;
-
-      const urlSuffix = "/api/vod/listVodSactions.action";
-      const searchUrl = `${this.domain}${urlSuffix}`;
-      const dataBody = {
-        "hasIntroduction": 0,
-        "vodUuid": vodUuid
-      };
-
-      const response = await httpPost(searchUrl, JSON.stringify(this.getPlayload(urlSuffix, dataBody)), {
-        headers: this.headers
-      });
-
-      if (!response || !response.data) {
+      const sactions = await this.fetchSactions(idInfo.vodUuid);
+      if (!sactions) {
         log("info", "[maiduidui] 获取详情信息响应为空");
-        return [];
+        return 0;
       }
-
-      const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
-
-      if (!this.assertAppResponse(data, urlSuffix)) return 0;
-
-      for (const epInfo of data?.data || []) {
-        if (epInfo.uuid === uuid) {
+      for (const epInfo of sactions) {
+        if (epInfo.uuid === idInfo.uuid) {
           return epInfo.duration;
         }
       }
       return 0;
     } catch (error) {
-      // 捕获请求中的错误
       log("error", "[maiduidui] getMaiduiduiDetail error:", {
         message: error.message,
         name: error.name,
@@ -275,38 +396,16 @@ class MaiduiduiSource extends BaseSource {
 
   async getEpisodes(id) {
     try {
-      const urlSuffix = "/api/vod/listVodSactions.action";
-      const searchUrl = `${this.domain}${urlSuffix}`;
-      const dataBody = {
-        "hasIntroduction": 0,
-        "vodUuid": id
-      };
-
-      const response = await httpPost(searchUrl, JSON.stringify(this.getPlayload(urlSuffix, dataBody)), {
-        headers: this.headers
-      });
-
-      if (!response || !response.data) {
+      const sactions = await this.fetchSactions(id);
+      if (!sactions) {
         log("info", "[maiduidui] 获取集信息响应为空");
         return [];
       }
-
-      const eps = [];
-
-      const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
-
-      if (!this.assertAppResponse(data, urlSuffix)) return [];
-
-      (data?.data || []).forEach(epInfo => {
-        eps.push({
-          title: epInfo.name,
-          episodeId: epInfo.uuid
-        });
-      });
-
-      return eps;
+      return sactions.map(epInfo => ({
+        title: epInfo.name,
+        episodeId: epInfo.uuid
+      }));
     } catch (error) {
-      // 捕获请求中的错误
       log("error", "[maiduidui] getMaiduiduiEposides error:", {
         message: error.message,
         name: error.name,
@@ -353,8 +452,8 @@ class MaiduiduiSource extends BaseSource {
       }
     }
 
-    // 使用 map 和 async 时需要返回 Promise 数组，并等待所有 Promise 完成
-    const processMaiduiduiAnimes = await Promise.all(filteredAnimes.map(async (anime) => {
+    // 限并发拉详情（最多 3 个并行），避免搜索结果多时瞬时请求量触发风控
+    const processOne = async (anime) => {
         try {
           const eps = await this.getEpisodes(anime.url);
           let links = [];
@@ -393,8 +492,15 @@ class MaiduiduiSource extends BaseSource {
         } catch (error) {
           log("error", `[maiduidui] Error processing anime: ${error.message}`);
         }
-      })
-    );
+    };
+    const processMaiduiduiAnimes = [];
+    let nextIndex = 0;
+    await Promise.all(Array.from({ length: Math.min(3, filteredAnimes.length) }, async () => {
+      while (nextIndex < filteredAnimes.length) {
+        const anime = filteredAnimes[nextIndex++];
+        processMaiduiduiAnimes.push(await processOne(anime));
+      }
+    }));
 
     this.sortAndPushAnimesByYear(tmpAnimes, curAnimes);
 
@@ -413,8 +519,8 @@ class MaiduiduiSource extends BaseSource {
     const segmentList = segmentResult.segmentList;
     log("info", `[maiduidui] 弹幕分段数量: ${segmentList.length}`);
 
-    // 并发请求所有弹幕段，限制并发数量为20
-    const MAX_CONCURRENT = 20;
+    // 并发请求所有弹幕段，限制并发数量为4（20 并发瞬时打满是典型爬虫形态，易触发风控）
+    const MAX_CONCURRENT = 4;
     const allComments = [];
     
     // 将segmentList分批处理，每批最多MAX_CONCURRENT个请求
@@ -454,9 +560,19 @@ class MaiduiduiSource extends BaseSource {
       return [];
     }
 
-    printFirst200Chars(allComments);
+    // 60 秒桶窗口 [times-4, times+55] 存在 4 秒重叠，按 uuid 去重
+    const seenUuid = new Set();
+    const deduped = allComments.filter(item => {
+      const key = item?.uuid;
+      if (key === undefined || key === null || key === "") return true;
+      if (seenUuid.has(key)) return false;
+      seenUuid.add(key);
+      return true;
+    });
 
-    return allComments;
+    printFirst200Chars(deduped);
+
+    return deduped;
   }
 
   async getEpisodeDanmuSegments(id) {
@@ -496,26 +612,21 @@ class MaiduiduiSource extends BaseSource {
       const vodUuid = idInfo.vodUuid;
 
       const urlSuffix = "/api/barrage/vodBarrage396.action";
-      const searchUrl = `${this.domain}${urlSuffix}`;
       const dataBody = {
         "sactionUuid": uuid,
         "times": segment.segment_start,
         "vodUuid": vodUuid
       };
 
-      const response = await httpPost(searchUrl, JSON.stringify(this.getPlayload(urlSuffix, dataBody)), {
-        headers: this.headers,
-        retries: 1,
-      });
+      const parsedData = await this.postApp(urlSuffix, dataBody, { retries: 1 });
 
       // 处理响应数据并返回 contents 格式的弹幕
       let contents = [];
-      if (response && response.data) {
-        const parsedData = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+      if (parsedData) {
         if (!this.assertAppResponse(parsedData, urlSuffix)) return [];
         const danmakuList = Array.isArray(parsedData.data) ? parsedData.data : [];
         danmakuList.forEach(danmakuItem => {
-          contents.push(...danmakuItem.barrageList);
+          if (Array.isArray(danmakuItem?.barrageList)) contents.push(...danmakuItem.barrageList);
         });
       }
 
@@ -527,14 +638,9 @@ class MaiduiduiSource extends BaseSource {
   }
 
   buildDanAnyPayload(comments) {
-    const barrageList = comments.map(item => (
-      item && !Array.isArray(item.colorList)
-        ? { ...item, colorList: [item.color || '#FFFFFF'] }
-        : item
-    ));
     return {
       adapterId: 'dan_any.adapter.maiduidui-json',
-      payload: { msgType: 0, msg: '', data: [{ times: 0, barrageList }] },
+      payload: comments,
       options: { platformTag: 'maiduidui', extractLikes: true, preserveGradient: true },
     };
   }
@@ -542,7 +648,7 @@ class MaiduiduiSource extends BaseSource {
   formatComments(comments) {
     return comments.map(c => ({
       cid: Number(c.uuid),
-      p: `${(c.times).toFixed(2)},1,${hexToInt(c.color.replace("#", ""))},[maiduidui]`,
+      p: `${(c.times).toFixed(2)},1,${hexToInt(String(c.color || '').replace("#", ""))},[maiduidui]`,
       m: c.content,
       t: c.times
     }));
@@ -552,4 +658,4 @@ class MaiduiduiSource extends BaseSource {
 
 export default MaiduiduiSource;
 
-export { SEARCH_EMPTY_RETRY_DELAYS_MS, SEARCH_REQUEST_TIMEOUT_MS };
+export { SEARCH_EMPTY_RETRY_DELAYS_MS, SEARCH_REQUEST_TIMEOUT_MS, SEARCH_MIN_INTERVAL_MS, WEB_SEARCH_COOLDOWN_MS, setSearchSleep, resetSearchThrottle };

@@ -7,6 +7,7 @@ import { parseOffsetRules } from '../utils/offset-util.js';
 import { parseAutoMatchMappingRules } from '../utils/auto-match-mapping-util.js';
 import { normalizePlatformGroup, platformTitleKey } from '../utils/platform-util.js';
 import { registerTraceConfigAccessors } from '../utils/pipeline-trace.js';
+import { parseIpCidrList } from '../utils/http-shared-ssrf.js';
 
 export class Envs {
   static env;
@@ -23,12 +24,12 @@ export class Envs {
   static sensitiveKeys = new Set();
 
   // 允许在值中写入 # 等 dotenv 视为注释字符的变量；读取时绕过 dotenv 截断以保留完整内容。加密变量按掩码写入预览集合，原始值仅供运行期使用与日志脱敏。
-  static RAW_ENV_KEYS = new Set(['ADMIN_TOKEN', 'AI_API_KEY', 'AI_MATCH_PROMPT', 'ANIME_TITLE_FILTER', 'AUTO_MATCH_MAPPING_TABLE', 'BLOCKED_WORDS', 'BILIBILI_COOKIE', 'COLOR_POOL', 'CUSTOM_MERGE_RULES', 'CUSTOM_SOURCE_API_URL', 'DANDANPLAY_ACCOUNT', 'DANDANPLAY_PASSWORD', 'DANMU_OFFSET', 'DANMU_PUSH_URL', 'DANMU_WATERMARK_SECRET', 'DANMU_WATERMARK_TEXT', 'DEPLOY_PLATFROM_ACCOUNT', 'DEPLOY_PLATFROM_PROJECT', 'DEPLOY_PLATFROM_TOKEN', 'DOUBAN_COOKIE', 'EPISODE_TITLE_FILTER', 'IP_BLACKLIST', 'LOCAL_REDIS_URL', 'OTHER_SERVER', 'PROXY_URL', 'TITLE_MAPPING_TABLE', 'TITLE_NOISE_FILTER', 'TITLE_PLATFORM_MAP', 'TMDB_API_KEY', 'TOKEN', 'UPSTASH_REDIS_REST_TOKEN', 'UPSTASH_REDIS_REST_URL', 'VOD_SERVERS']);
+  static RAW_ENV_KEYS = new Set(['ADMIN_TOKEN', 'AI_API_KEY', 'AI_MATCH_PROMPT', 'ANIME_TITLE_FILTER', 'AUTO_MATCH_MAPPING_TABLE', 'BILIBILI_ACCESS_KEY', 'BILIBILI_COOKIE', 'BLOCKED_WORDS', 'COLOR_POOL', 'CUSTOM_MERGE_RULES', 'CUSTOM_SOURCE_API_URL', 'DANDANPLAY_ACCOUNT', 'DANDANPLAY_PASSWORD', 'DANMU_OFFSET', 'DANMU_PUSH_URL', 'DANMU_WATERMARK_SECRET', 'DANMU_WATERMARK_TEXT', 'DEPLOY_PLATFROM_ACCOUNT', 'DEPLOY_PLATFROM_PROJECT', 'DEPLOY_PLATFROM_TOKEN', 'DOUBAN_COOKIE', 'EPISODE_TITLE_FILTER', 'HONGGUO_DEVICE_IDENTITY', 'IP_BLACKLIST', 'LOCAL_REDIS_URL', 'MAIDUIDUI_DEVICE_IDENTITY', 'MAIDUIDUI_WEB_TOKEN', 'OTHER_SERVER', 'PROXY_URL', 'SOURCE_CHANNELS', 'TITLE_MAPPING_TABLE', 'TITLE_NOISE_FILTER', 'TITLE_PLATFORM_MAP', 'TMDB_API_KEY', 'TOKEN', 'UPSTASH_REDIS_REST_TOKEN', 'UPSTASH_REDIS_REST_URL', 'VOD_SERVERS']);
 
   static VOD_ALLOWED_PLATFORMS = ['qiyi', 'bilibili1', 'imgo', 'youku', 'qq', 'migu', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan']; // vod允许的播放平台
-  static ALLOWED_PLATFORMS = ['qiyi', 'bilibili1', 'imgo', 'youku', 'qq', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm', 'custom']; // 全部源允许的播放平台
-  static ALLOWED_SOURCES = ['360', 'vod', 'tmdb', 'douban', 'tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm', 'custom', 'local']; // 允许的源
-  static MERGE_ALLOWED_SOURCES = ['tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm']; // 允许的源合并
+  static ALLOWED_PLATFORMS = ['qiyi', 'bilibili1', 'imgo', 'youku', 'qq', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dongmanguo', 'jcy', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm', 'custom']; // 全部源允许的播放平台
+  static ALLOWED_SOURCES = ['360', 'vod', 'tmdb', 'douban', 'tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dongmanguo', 'jcy', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm', 'custom', 'local']; // 允许的源
+  static MERGE_ALLOWED_SOURCES = ['tencent', 'youku', 'iqiyi', 'imgo', 'bilibili', 'migu', 'renren', 'hanjutv', 'sohu', 'leshi', 'xigua', 'maiduidui', 'aiyifan', 'hongguo', 'dongmanguo', 'jcy', 'dandan', 'bahamut', 'animeko', 'lanerc', '5dm']; // 允许的源合并
   static ASS_FONT_PRESETS = ['Microsoft YaHei', 'SimHei', 'SimSun', 'PingFang SC', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', 'Arial'];
   static DEFAULT_AI_MATCH_PROMPT = `你是一个专业的影视匹配专家，你的的任务是根据用户提供的 JSON 数据，从候选动漫列表中匹配最符合条件的动漫及集数。
 
@@ -431,11 +432,11 @@ export class Envs {
       '高光回顾|背景音乐|OST|音乐MV|歌曲MV|前季回顾|剧情回顾|往期回顾|内容总结|剧情盘点|精选合集|剪辑合集|混剪视频|' +
       '独家专访|演员访谈|导演访谈|主创访谈|媒体采访|发布会采访|陪看(记)?|试看版|短剧|精编|' +
       '(?<!(Love|Disney|One|C|Note|S\\d+|\\+|&|\\s))Plus|独家版|(?<!(导演|加长|周年))特别版(?!(图|画))|短片|' +
-      '(?<!(新闻|紧急|临时|召开|破坏|大闹|澄清|道歉|新品|产品|事故))发布会|解忧局|走心局|火锅局|巅峰时刻|坞里都知道|福持目标坞民|' +
+      '(?<!(新闻|紧急|临时|召开|破坏|大闹|澄清|道歉|新品|产品|事故))发布会|巅峰时刻|坞里都知道|福持目标坞民|' +
       '福利(?!(院|会|主义|课))篇|(福利|加更|番外|彩蛋|衍生|特别|收官|游戏|整蛊|日常)篇|独家(?!(记忆|试爱|报道|秘方|占有|宠爱|恩宠))|' +
       
-      // [6] “局”字深度逻辑防御，保护: 公安/警察/税务/教育/档案/交通/邮局等局, 以及做局/破局/局中局/局长
-      '.{2,}(?<!(市|分|警|总|省|卫|药|政|监|结|大|开|破|布|僵|困|骗|赌|胜|败|定|乱|危|迷|谜|入|搅|设|中|残|平|和|终|变|对|安|做|书|画|察|务|案|通|信|育|商|象|源|业|冰|邮))局(?!(长|座|势|面|部|内|外|中|限|促|气))|' +
+      // [6] 综艺花絮“局”词表，保护: 杀局/大局/情报局/邮局等正片标题
+      '(?:坦白|复盘|解忧|走心|谈心|聊天|闲聊|唠嗑|深聊|夜聊|夜话|卧谈|圆桌|交心|八卦|爆料|真心话|盲问|老友|熟人|全女|茶话|下午茶|早茶|火锅|烧烤|烤肉|宵夜|夜宵|饭|酒|聚餐|聚会|团圆|重聚|告别|派对|露营|游戏|整蛊|桌游|剧本杀|狼人|日常|福利|加更|番外|陪看|吐槽|直播|特别|惊喜|限定|会员|专属|杀青|收官|庆功|探班|团建|年会|幕后|破冰|充电|治愈|减压|爆笑|欢乐|总结|回顾)局|' +
       
       // [7] 观察室/纪录片/揭秘防御，保护: ICU观察室, 宇宙/自然/赛事全纪录, 揭秘者
       '(?<!(重症|隔离|实验|心理|审讯|单向|术后))观察室|上班那点事儿|周top|赛段|VLOG|' +
@@ -518,6 +519,20 @@ export class Envs {
     }
 
     return rules;
+  }
+
+  static resolveSsrfCheckMode() {
+    const raw = this.get('SSRF_CHECK_MODE', 'auto', 'string').trim().toLowerCase();
+    return ['auto', 'strict', 'host-only'].includes(raw) ? raw : 'auto';
+  }
+
+  static resolveSsrfAllowCidrs() {
+    const rawList = this.get('SSRF_ALLOW_CIDRS', '', 'string').trim();
+    const parsed = parseIpCidrList(rawList);
+    for (const entry of parsed.invalid) {
+      console.warn(`Invalid SSRF_ALLOW_CIDRS entry: ${entry}, skipped.`);
+    }
+    return { rules: parsed.rules, disableDefault: parsed.disableDefault };
   }
 
   /**
@@ -704,6 +719,7 @@ export class Envs {
 
       // 源配置
       'SOURCE_ORDER': { category: 'source', type: 'multi-select', options: this.ALLOWED_SOURCES, description: '源排序配置，默认douban,360,renren,hanjutv；添加 local 可搜索已上传的本地弹幕，按配置顺序排列搜索结果', accessor: 'sourceOrderArr' },
+      'SOURCE_CHANNELS': { category: 'source', type: 'text', description: '弹幕源请求通道与回退顺序，留空按各源默认顺序执行。格式：源:通道1,通道2;源:通道1。\n示例：bilibili:web,app,creator;youku:apk,cdn,web;iqiyi:br,z;tencent:json,pb;mango:web,opbarrage;aiyifan:app,web;xigua:main,backup;migu:web,app;renren:tv,mac,win,web\n其中 bilibili creator 通道需 BILIBILI_COOKIE 含 SESSDATA 才会启用，bilibili app 通道需 BILIBILI_ACCESS_KEY；renren 的配置顺序作用于弹幕接口回退（搜索/详情保留既有分阶段编排），legacy 作为旧网页域 rrmj.plus 的弹幕回退项。', accessor: 'sourceChannels' },
       'MERGE_SOURCE_PAIRS': { category: 'source', type: 'multi-select', options: this.MERGE_ALLOWED_SOURCES, description: '源合并配置，配置后将对应源合并同时一起获取弹幕返回，允许多组，允许多源，允许填单源表示保留原结果，一组中第一个为主源其余为副源，副源往主源合并，主源如果没有结果会轮替下一个作为主源。\n格式：源1&源2&源3 ，多组用逗号分隔。\n示例：dandan&bahamut&animeko,renren&hanjutv,renren', accessor: 'mergeSourcePairs' },
       'CUSTOM_MERGE_RULES': { category: 'source', type: 'text', sources: this.MERGE_ALLOWED_SOURCES, description: '合并映射表，用于自定义源合并行为。\n格式1(合并)：副源剧名/S季数@来源 -> 主源剧名/S季数@来源 | E副源集数>E主源集数\n格式2(阻断)：副源剧名/S季数@来源 × 主源剧名/S季数@来源\n说明：[/S季数] 与 [|路由规则] 为可选项，留空则交由程序判断。多个规则用分号隔开，多段路由用逗号分隔。\n示例：\n1. 常规合并：天气之子@bilibili -> 天气之子@dandan\n2. 多集路由：我推的孩子/S01@bahamut -> 我推的孩子/S03@dandan | E25~E35>E25~E35\n3. 阻断合并：辉夜大小姐想让我告白？～天才们的恋爱头脑战～(2020)@bilibili × 辉夜大小姐想让我告白～天才们的恋爱头脑战～ OVA(2021)【OVA】@dandan', accessor: 'customMergeRules' },
       'OTHER_SERVER': { category: 'source', type: 'text', description: '第三方弹幕服务器，默认https://api.danmu.icu', accessor: 'otherServer' , sensitive: true },
@@ -712,12 +728,16 @@ export class Envs {
       'VOD_RETURN_MODE': { category: 'source', type: 'select', options: ['all', 'fastest'], description: 'VOD返回模式：all（所有站点）或 fastest（最快的站点），默认fastest', accessor: 'vodReturnMode' },
       'VOD_REQUEST_TIMEOUT': { category: 'source', type: 'number', description: 'VOD请求超时时间，默认10000', min: 5000, max: 30000, accessor: 'vodRequestTimeout' },
       'BILIBILI_COOKIE': { category: 'source', type: 'text', description: 'B站Cookie', accessor: 'bilibliCookie' , sensitive: true },
+      'BILIBILI_ACCESS_KEY': { category: 'source', type: 'text', description: 'B站App access_key（用于 App 弹幕通道 x/v2/dm/list/seg.so）', accessor: 'bilibiliAccessKey' , sensitive: true },
       'DOUBAN_COOKIE': { category: 'source', type: 'text', description: '豆瓣Cookie', accessor: 'doubanCookie' , sensitive: true },
       'YOUKU_CONCURRENCY': { category: 'source', type: 'number', description: '优酷并发配置，默认8', min: 1, max: 16, accessor: 'youkuConcurrency' },
       'TENCENT_CONCURRENCY': { category: 'source', type: 'number', description: '腾讯弹幕分片并发配置，默认100', min: 1, max: 200, accessor: 'tencentConcurrency' },
       'IQIYI_CONCURRENCY': { category: 'source', type: 'number', description: '爱奇艺弹幕分片并发配置，默认100', min: 1, max: 200, accessor: 'iqiyiConcurrency' },
       'DANDANPLAY_ACCOUNT': { category: 'source', type: 'text', description: '弹弹play账号（dandan 源使用）。\n与密码同时填写后开启 NipaPlay 中转弹弹play辅助服务，使用 NipaPlay 获取弹幕与兜底，解决默认服务端无弹幕与更新缓慢的问题，并开启弹弹聚合弹幕实时拉取功能\n（实时拉取注意：需先开启对应源；指向的平台视频若已下架将无法获取；含巴哈姆特平台时需确保能够连通巴哈）。', accessor: 'dandanplayAccount' , sensitive: true },
       'DANDANPLAY_PASSWORD': { category: 'source', type: 'text', description: '弹弹play密码（dandan 源使用）\n与账号同时填写后开启 NipaPlay 中转弹弹play辅助服务。\n点击编辑界面的测试连通性按钮可验证账号与 NipaPlay 中转弹弹play服务端是否可用', accessor: 'dandanplayPassword' , sensitive: true },
+      'HONGGUO_DEVICE_IDENTITY': { category: 'source', type: 'text', description: '红果短剧设备身份 JSON 覆盖（默认自动生成并落盘，含 deviceId/iid/cdid/openudid 键）', accessor: 'hongguoDeviceIdentity' , sensitive: true },
+      'MAIDUIDUI_DEVICE_IDENTITY': { category: 'source', type: 'text', description: '埋堆堆设备身份 JSON 覆盖（默认自动生成并落盘，含 deviceNum 键）', accessor: 'maiduiduiDeviceIdentity' , sensitive: true },
+      'MAIDUIDUI_WEB_TOKEN': { category: 'source', type: 'text', description: '埋堆堆网页登录态 webToken（即 Cookie wtkofmdd，仅真实登录态需要填写；填写后按官方 webToken 签名恢复网页搜索通道）', accessor: 'maiduiduiWebToken' , sensitive: true },
       
       // 匹配配置：标题过滤规则置于启用开关之前，开关的作用对象是规则
       'PLATFORM_ORDER': { category: 'match', type: 'multi-select', options: this.ALLOWED_PLATFORMS, description: '平台排序配置，可以配置自动匹配时的优选平台。\n当配置合并平台的时候，可以指定期望的合并源，\n示例：一个结果返回了"dandan&bilibili1&animeko"和"youku"时，\n当配置"youku"时返回"youku" \n当配置"dandan&animeko"时返回"dandan&bilibili1&animeko"', accessor: 'platformOrderArr' },
@@ -755,6 +775,10 @@ export class Envs {
       'DANMU_WATERMARK_INTERVAL': { category: 'danmu', type: 'number', min: 30, max: 1800, description: '水印注入间隔（秒），默认 300，范围 30-1800；每次会加入少量随机抖动', accessor: 'danmuWatermarkInterval' },
       'DANMU_OFFSET': { category: 'danmu', type: 'text', sources: this.ALLOWED_SOURCES, description: '弹幕时间偏移配置，格式：剧名:秒 或 剧名/季:秒 或 剧名/季/集:秒，支持指定来源：剧名@来源:秒 或 剧名/季@来源1&来源2:秒，多条用逗号分隔，正数表示弹幕延后（向右），负数表示弹幕提前（向左）。支持百分比模式：在路径或来源末尾追加 %，如 东方/S03/E02@tencent%:11，按公式 原时间 * (视频时长 + 偏移秒数) / 视频时长 缩放全部弹幕时间。示例：overlord/S01:90,re-zero/S02@bilibili:120,re-zero/S02/E03@dandan&bilibili:10,东方/S03/E02@tencent%:11', accessor: 'danmuOffset' },
       'HONGGUO_MERGE_ALL_EPISODES': { category: 'danmu', type: 'boolean', description: '红果短剧合并全集弹幕，默认关闭。启用后保留真实集数，管理页获取全集前会确认并使用分片请求。', accessor: 'hongguoMergeAllEpisodes' },
+      'DAN_ANY_MODE': { category: 'danmu', type: 'select', options: ['auto', 'dual', 'lite', 'full'], description: 'dan-any 解析与转换模式：auto（默认，按有效内存/V8 堆上限/CPU 自动选择）、dual（前台轻量 + 后台全量热切换，低配或堆预算不足时保留 Lite）、lite（仅轻量引擎，内存与延迟最低）、full（直接全量引擎；低堆限或大批量任务超预算时拒绝并报错；低版本 Node 可能耗时较长）', accessor: 'danAnyMode' },
+      'DAN_ANY_BACKEND': { category: 'danmu', type: 'select', options: ['auto', 'wasm', 'js'], description: 'dan-any 计算后端：auto（默认，按设备内存水位、任务类型与 WasmGC 能力自动选最优后端，低内存环境不预热 WASM 防 OOM）、wasm（优先 WebAssembly）、js（强制纯 JS 后端）', accessor: 'danAnyBackend' },
+      'DAN_ANY_NATIVE_DOWNGRADE': { category: 'danmu', type: 'select', options: ['raw_text', 'drop', 'off'], description: 'dan-any 高级弹幕（如 B 站 mode 7/BAS）降级策略：raw_text（默认，优先提取展示正文，无法解析的可打印文本保留原文）、drop（仅保留成功提取正文的记录，丢弃无法解析的高级弹幕）、off（关闭降级插件）', accessor: 'danAnyNativeDowngrade' },
+      'DAN_ANY_EXPORT_EMBED': { category: 'danmu', type: 'select', options: ['default', 'embed', 'lossy', 'none'], description: 'dan-any 平台格式导出元数据模式：default（沿用适配器默认）、embed（嵌入无损还原元数据）、lossy（仅保留有损扩展）、none（纯净原生导出，不附带 dan_any 扩展字段）', accessor: 'danAnyExportEmbed' },
       'DANMU_OUTPUT_FORMAT': { category: 'danmu', type: 'select', options: ['json', 'xml', 'ass', ...danAnyFormats], description: '弹幕输出格式，默认json', accessor: 'danmuOutputFormat' },
       'ASS_FONT_NAME': { category: 'danmu', type: 'combo', options: this.ASS_FONT_PRESETS, description: 'ASS 字体，默认 Microsoft YaHei，可从预设选择或输入任意字体名，需播放器系统已安装', accessor: 'assFontName' },
       'ASS_FONT_SIZE': { category: 'danmu', type: 'number', min: 12, max: 96, description: 'ASS 字号，默认40', accessor: 'assFontSize' },
@@ -764,7 +788,9 @@ export class Envs {
       'ASS_LINE_GAP': { category: 'danmu', type: 'number', min: 0, max: 20, description: 'ASS 上下轨道间距，默认2，随分辨率等比缩放', accessor: 'assLineGap' },
       'ASS_SIDE_MARGIN': { category: 'danmu', type: 'number', min: 0, max: 20, description: 'ASS 左右留白，默认2，随分辨率等比缩放', accessor: 'assSideMargin' },
       'ASS_OPACITY': { category: 'danmu', type: 'number', min: 0, max: 100, description: 'ASS 不透明度百分比，默认100', accessor: 'assOpacity' },
-      'ASS_DISPLAY_AREA': { category: 'danmu', type: 'number', min: 10, max: 100, description: 'ASS 滚动弹幕可用高度百分比，默认40，不影响底部弹幕贴底（底部保留字幕安全边距）', accessor: 'assDisplayArea' },
+      'ASS_DISPLAY_AREA': { category: 'danmu', type: 'number', min: 10, max: 100, description: '滚动弹幕高度%，默认40', accessor: 'assDisplayArea' },
+      'ASS_TOP_AREA': { category: 'danmu', type: 'number', min: 0, max: 100, description: '顶部高度%', accessor: 'assTopArea' },
+      'ASS_BOTTOM_IGNORE_RESERVE': { category: 'danmu', type: 'boolean', description: '底部贴底', accessor: 'assBottomIgnoreReserve' },
       'ASS_SCROLL_DURATION': { category: 'danmu', type: 'number', min: 1, max: 30, description: 'ASS 滚动弹幕时长（秒），默认10', accessor: 'assScrollDuration' },
       'ASS_STATIC_DURATION': { category: 'danmu', type: 'number', min: 1, max: 30, description: 'ASS 顶部/底部弹幕时长（秒），默认5', accessor: 'assStaticDuration' },
       'DANMU_PUSH_URL': { category: 'danmu', type: 'text', description: '弹幕推送地址，示例 http://127.0.0.1:9978/action?do=refresh&type=danmaku&path= ', accessor: 'danmuPushUrl' , sensitive: true },
@@ -773,7 +799,8 @@ export class Envs {
       'LOCAL_CACHE_ENABLED': { category: 'cache', type: 'boolean', description: '通用文件缓存开关，默认开启且仍需已有 .cache 目录；关闭后不读取或写入通用文件缓存，包括收藏与定时计划；已配置 Upstash 时仍可持久化。不影响本地弹幕文件、Bangumi Data 或 Redis', accessor: 'localCacheEnabled' },
       'SEARCH_CACHE_MINUTES': { category: 'cache', type: 'number', description: '搜索结果缓存时间(分钟)，默认3', min: 1, max: 120, accessor: 'searchCacheMinutes' },
       'COMMENT_CACHE_MINUTES': { category: 'cache', type: 'number', description: '弹幕缓存时间(分钟)，默认3', min: 1, max: 120, accessor: 'commentCacheMinutes' },
-      'COMMENT_CACHE_MIN_COUNT': { category: 'cache', type: 'number', description: '弹幕缓存最少条数，低于该值时重新获取，默认100，设置0关闭', min: 0, max: 10000, accessor: 'commentCacheMinCount' },
+      'COMMENT_CACHE_MIN_COUNT': { category: 'cache', type: 'number', description: '弹幕缓存最少条数，低于该值时重新获取；旧缓存多于新结果时可回退，默认100，设置0关闭条数下限', min: 0, max: 10000, accessor: 'commentCacheMinCount' },
+      'COMMENT_CACHE_PERSIST': { category: 'cache', type: 'boolean', description: '弹幕与 dan-any 全量格式二级持久化开关，默认开启；开启后在已启用 Redis 或 .cache 文件缓存时将全量结果 Gzip 压缩持久化，跨重启与多实例复用', accessor: 'commentCachePersist' },
       'BANGUMI_DATA_CACHE_DAYS': { category: 'cache', type: 'number', description: 'Bangumi Data 缓存有效期(天)，设置0则每次请求时强制异步更新，默认7天', min: 0, max: 30, accessor: 'bangumiDataCacheDays' },
       'REMEMBER_LAST_SELECT': { category: 'cache', type: 'boolean', description: '记住明确手动选择的结果；自动匹配后直接获取其返回结果不会写入偏好', accessor: 'rememberLastSelect' },
       'MAX_LAST_SELECT_MAP': { category: 'cache', type: 'number', description: '记住上次选择映射缓存大小限制，默认100', min: 10, max: 1000, accessor: 'MAX_LAST_SELECT_MAP' },
@@ -792,6 +819,8 @@ export class Envs {
       'DEPLOY_PLATFROM_TOKEN': { category: 'system', type: 'text', description: '部署平台访问令牌', accessor: 'deployPlatformToken' , sensitive: true },
       'NODE_TLS_REJECT_UNAUTHORIZED': { category: 'system', type: 'number', description: '在建立 HTTPS 连接时是否验证服务器的 SSL/TLS 证书，0表示忽略，默认为1', min: 0, max: 1, accessor: 'NODE_TLS_REJECT_UNAUTHORIZED' },
       'IP_BLACKLIST': { category: 'system', type: 'text', description: 'IP 黑名单列表，支持逗号/分号/换行分隔，支持 /regex/ 或 /regex/i 正则，支持 IPv4/IPv6 CIDR（如 10.0.0.0/4、2001:db8::/64）。命中则拒绝请求', accessor: 'ipBlacklist' , sensitive: true },
+      'SSRF_CHECK_MODE': { category: 'system', type: 'select', options: ['auto', 'strict', 'host-only'], description: 'SSRF 出站校验模式：auto（默认，自建 Node/Docker 自动放行标准透明代理 FakeIP DNS 解析段，Vercel/Netlify/EdgeOne/Cloudflare/HuggingFace 等云与 Serverless 容器自动收紧为纯严格模式）、strict（始终严格校验 DNS 且不启用默认 FakeIP 白名单）、host-only（保留 URL/重定向主机校验并跳过 DNS IP 校验）', accessor: 'ssrfCheckMode' },
+      'SSRF_ALLOW_CIDRS': { category: 'system', type: 'text', description: 'SSRF DNS 解析结果额外放行的 IP/CIDR 列表（仅作用于域名 DNS 解析，不放行 URL 字面 IP；命中时跳过连接 IP 固定）。逗号/分号/换行分隔，填 none 可在 auto 模式下禁用默认 FakeIP 白名单', accessor: 'ssrfAllowCidrs' },
     };
     
     // 配置目录是展示名的唯一来源，按其中 accessor 注册追踪映射
@@ -805,6 +834,7 @@ export class Envs {
       favoriteRequireAdmin: this.get('FAVORITE_REQUIRE_ADMIN', false, 'boolean'), // 收藏写入和管理接口是否必须使用 admin token；列表始终公开
       localDanmuNotRequireAdmin: this.get('LOCAL_DANMU_NOT_REQUIRE_ADMIN', false, 'boolean'),
       sourceOrderArr: this.resolveSourceOrder(), // 源排序
+      sourceChannels: this.get('SOURCE_CHANNELS', '', 'string'), // 弹幕源请求通道及回退顺序
       mergeSourcePairs: mergeSourcePairs, // 源合并配置，用于将源合并获取
       customMergeRules: this.resolveCustomMergeRules(), // 合并映射表，用于自定义源合并行为。
       otherServer: this.get('OTHER_SERVER', 'https://api.danmu.icu', 'string', true), // 第三方弹幕服务器
@@ -813,12 +843,16 @@ export class Envs {
       vodReturnMode: this.get('VOD_RETURN_MODE', 'fastest', 'string').toLowerCase(), // vod返回模式：all（所有站点）或 fastest（最快的站点）
       vodRequestTimeout: this.get('VOD_REQUEST_TIMEOUT', '10000', 'string'), // vod超时时间（默认10秒）
       bilibliCookie: this.get('BILIBILI_COOKIE', '', 'string', true), // b站cookie
+      bilibiliAccessKey: this.get('BILIBILI_ACCESS_KEY', '', 'string', true), // B站App access_key
       doubanCookie: this.get('DOUBAN_COOKIE', '', 'string', true), // 豆瓣cookie
       youkuConcurrency: Math.min(this.get('YOUKU_CONCURRENCY', 8, 'number'), 16), // 优酷并发配置
       tencentConcurrency: Math.max(1, Math.min(this.get('TENCENT_CONCURRENCY', 100, 'number'), 200)), // 腾讯弹幕分片并发配置
       iqiyiConcurrency: Math.max(1, Math.min(this.get('IQIYI_CONCURRENCY', 100, 'number'), 200)), // 爱奇艺弹幕分片并发配置
       dandanplayAccount: this.get('DANDANPLAY_ACCOUNT', '', 'string', true), // 弹弹play账号，dandan 源使用
       dandanplayPassword: this.get('DANDANPLAY_PASSWORD', '', 'string', true), // 弹弹play密码，dandan 源使用
+      hongguoDeviceIdentity: this.get('HONGGUO_DEVICE_IDENTITY', '', 'string', true),
+      maiduiduiDeviceIdentity: this.get('MAIDUIDUI_DEVICE_IDENTITY', '', 'string', true),
+      maiduiduiWebToken: this.get('MAIDUIDUI_WEB_TOKEN', '', 'string', true),
       platformOrderArr: platformOrderArr, // 自动匹配优选平台
       titlePlatformMap: this.resolveTitleMappingTable('TITLE_PLATFORM_MAP', platformTitleKey, value => normalizePlatformGroup(value, this.ALLOWED_PLATFORMS)),
       animeTitleFilter: this.resolveAnimeTitleFilter(), // 剧名正则过滤
@@ -847,8 +881,25 @@ export class Envs {
       logLevel: this.get('LOG_LEVEL', 'info', 'string'), // 日志级别配置（默认 info，可选值：error, warn, info）
       searchCacheMinutes: this.get('SEARCH_CACHE_MINUTES', 3, 'number'), // 搜索结果缓存时间配置（分钟，默认 3）
       commentCacheMinutes: this.get('COMMENT_CACHE_MINUTES', 3, 'number'), // 弹幕缓存时间配置（分钟，默认 3）
-      commentCacheMinCount: this.get('COMMENT_CACHE_MIN_COUNT', 100, 'number'), // 弹幕缓存最少条数，低于该值时忽略缓存（默认 100，0 表示关闭）
+      commentCacheMinCount: this.get('COMMENT_CACHE_MIN_COUNT', 100, 'number'), // 弹幕最少条数下限（默认 100，0 表示关闭）
+      commentCachePersist: this.get('COMMENT_CACHE_PERSIST', true, 'boolean'), // 弹幕与全量格式二级持久化开关（默认 true）
       hongguoMergeAllEpisodes: this.get('HONGGUO_MERGE_ALL_EPISODES', false, 'boolean'), // 红果短剧是否合并全集弹幕（默认 false）
+      danAnyMode: (() => {
+        const value = this.get('DAN_ANY_MODE', 'auto', 'string').trim().toLowerCase();
+        return ['auto', 'dual', 'lite', 'full'].includes(value) ? value : 'auto';
+      })(),
+      danAnyBackend: (() => {
+        const value = this.get('DAN_ANY_BACKEND', 'auto', 'string').trim().toLowerCase();
+        return ['auto', 'wasm', 'js'].includes(value) ? value : 'auto';
+      })(),
+      danAnyNativeDowngrade: (() => {
+        const value = this.get('DAN_ANY_NATIVE_DOWNGRADE', 'raw_text', 'string').trim().toLowerCase();
+        return ['raw_text', 'drop', 'off'].includes(value) ? value : 'raw_text';
+      })(),
+      danAnyExportEmbed: (() => {
+        const value = this.get('DAN_ANY_EXPORT_EMBED', 'default', 'string').trim().toLowerCase();
+        return ['default', 'embed', 'lossy', 'none'].includes(value) ? value : 'default';
+      })(),
       convertTopBottomToScroll: this.get('CONVERT_TOP_BOTTOM_TO_SCROLL', false, 'boolean'), // 顶部/底部弹幕转换为浮动弹幕配置（默认 false，禁用转换）
       convertColor: this.get('CONVERT_COLOR', 'default', 'string'), // 弹幕转换颜色配置，支持 default、white、color（默认 default，禁用转换）
       colorPool: this.get('COLOR_POOL', '16777215,16777215,16777215,16777215,16777215,16777215,16777215,16777215,16744319,16752762,16774799,9498256,8388564,8900346,14204888,16758465', 'string'), // 自定义颜色池，CONVERT_COLOR为color时生效
@@ -864,6 +915,8 @@ export class Envs {
       assSideMargin: this.get('ASS_SIDE_MARGIN', '2', 'string'),
       assOpacity: this.get('ASS_OPACITY', '100', 'string'),
       assDisplayArea: this.get('ASS_DISPLAY_AREA', '40', 'string'),
+      assTopArea: this.get('ASS_TOP_AREA', '0', 'string'),
+      assBottomIgnoreReserve: this.get('ASS_BOTTOM_IGNORE_RESERVE', false, 'boolean'),
       assScrollDuration: this.get('ASS_SCROLL_DURATION', '10', 'string'),
       assStaticDuration: this.get('ASS_STATIC_DURATION', '5', 'string'),
       strictTitleMatch: this.get('STRICT_TITLE_MATCH', false, 'boolean'), // 严格标题匹配模式配置（默认 false，宽松模糊匹配）
@@ -874,6 +927,8 @@ export class Envs {
       autoMatchMappingTable: this.resolveAutoMatchMappingTable(), // 自动匹配标题/季度/集数映射规则
       autoMatchMappingTableUrl: this.get('AUTO_MATCH_MAPPING_TABLE_URL', '', 'string', true), // 远程季集映射表地址
       ipBlacklist: this.resolveIpBlacklist(), // IP 黑名单（支持正则）
+      ssrfCheckMode: this.resolveSsrfCheckMode(),
+      ssrfAllowCidrs: this.resolveSsrfAllowCidrs(),
       aiBaseUrl: this.get('AI_BASE_URL', 'https://api.openai.com/v1', 'string'), // AI服务基础URL
       aiModel: this.get('AI_MODEL', 'gpt-4o', 'string'), // AI模型名称
       aiApiKey: this.get('AI_API_KEY', '', 'string', true), // AI服务API密钥
