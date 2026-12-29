@@ -35,6 +35,8 @@ import XiguaSource from './xigua.js';
 import MaiduiduiSource from './maiduidui.js';
 import AiyifanSource from './aiyifan.js';
 import HongguoSource from './hongguo.js';
+import DongmanguoSource from './dongmanguo.js';
+import JcySource from './jcy.js';
 import AnimekoSource from './animeko.js';
 import LanercSource from './lanerc.js';
 import FiveDmSource from './5dm.js';
@@ -55,7 +57,7 @@ import LocalSource from './local.js';
 //                      (searchResult, queryTitle, isolatedAnimes, isolatedDetailStore, targetSeason) 的适配器；
 //                      未提供时默认调用 instance.handleAnimes(searchResult, queryTitle, isolatedAnimes, isolatedDetailStore, targetSeason)
 //                      新增源若 handleAnimes 签名标准（5 参），可不提供 handleAdapter
-const SOURCE_REGISTRY = [
+export const SOURCE_REGISTRY = [
   { key: '360',       logName: '360kan',  factory: () => new Kan360Source(), deps: [], displayName: '360 影视', aggregator: true },
   { key: 'vod',       logName: '',        factory: () => new VodSource(), deps: [], extraSearchArgs: true, displayName: 'VOD 服务器', aggregator: true,
     handleAdapter: async (instance, searchResult, queryTitle, isolatedAnimes, isolatedDetailStore, targetSeason) => {
@@ -89,6 +91,8 @@ const SOURCE_REGISTRY = [
   { key: 'maiduidui', logName: '',        factory: () => new MaiduiduiSource(), deps: [], displayName: '埋堆堆' },
   { key: 'aiyifan',   logName: '',        factory: () => new AiyifanSource(), deps: [], displayName: '爱壹帆' },
   { key: 'hongguo',   logName: '',        factory: () => new HongguoSource(), deps: [], displayName: '红果短剧' },
+  { key: 'dongmanguo', logName: '',       factory: () => new DongmanguoSource(), deps: [], displayName: '动漫共和国' },
+  { key: 'jcy',       logName: '',        factory: () => new JcySource(), deps: [], displayName: '囧次元' },
   { key: 'animeko',   logName: '',        factory: () => new AnimekoSource(), deps: [], displayName: 'Animeko' },
   { key: 'lanerc',    logName: '',        factory: () => new LanercSource(), deps: [], displayName: 'Lanerc' },
   { key: '5dm',       logName: '',        factory: () => new FiveDmSource(), deps: [], displayName: '5dm' },

@@ -1,5 +1,6 @@
-import { Globals, globals } from "../configs/globals.js";
-import { getEpisodeIdFloor, queryCacheKeys } from "../utils/cache-util.js";
+import { Globals, globals, isLocalDeployPlatform } from "../configs/globals.js";
+import { clearCommentCache, getEpisodeIdFloor, queryCacheKeys } from "../utils/cache-util.js";
+import { clearPersistedCommentCache } from "../utils/comment-cache-store.js";
 import { jsonResponse } from "../utils/http-util.js";
 import { HTML_TEMPLATE } from "../ui/template.js";
 import { formatLogMessage, log } from "../utils/log-util.js";
@@ -26,7 +27,7 @@ export function handleUI() {
     .replace("globals.uiTheme", resolveUiTheme(globals.uiTheme))
     .replace("globals.localDanmuCanUpload", String(localDanmuCanUpload))
     .replace("globals.localDanmuRedisValid", String(globals.redisValid === true))
-    .replace("globals.localDanmuIsCloud", String(Boolean(globals.deployPlatform && globals.deployPlatform.toLowerCase() !== 'node')));
+    .replace("globals.localDanmuIsCloud", String(Boolean(globals.deployPlatform && !isLocalDeployPlatform())));
 
   return new Response(html, {
     headers: {
@@ -119,10 +120,10 @@ export async function handleDeploy() {
     const deployPlatform = globals.deployPlatform;
     log("info", `[system] [server] Deployment request received for platform: ${deployPlatform}`);
     
-    // 如果是 Node 部署，直接返回成功，因为 Node 环境不需要重新部署
-    if (deployPlatform.toLowerCase() === 'node') {
-      log("info", `[system] [server] Node/Docker deployment - no redeployment needed, config changes take effect automatically`);
-      return jsonResponse({ success: true, message: "Node/Docker deployment - configuration changes take effect automatically" }, 200);
+    // Node / Loon 均为本地持久化，配置即时生效，不需要重新部署
+    if (isLocalDeployPlatform(deployPlatform)) {
+      log("info", `[system] [server] ${deployPlatform} deployment - no redeployment needed, config changes take effect automatically`);
+      return jsonResponse({ success: true, message: `${deployPlatform} deployment - configuration changes take effect automatically, no redeployment needed` }, 200);
     }
     
     // 对于其他平台（如 Cloudflare、Vercel、Netlify 等），使用相应的 Handler 触发部署
@@ -210,7 +211,7 @@ export async function handleClearCache(req) {
     lastSelectMap: () => { globals.lastSelectMap = new Map(); }, // 重新创建 Map 对象
     // 清理搜索和弹幕缓存
     searchCache: () => { globals.searchCache = new Map(); },
-    commentCache: () => { globals.commentCache = new Map(); },
+    commentCache: () => { clearCommentCache(); },
     requestHistory: () => {
       globals.requestHistory = new Map();
       globals.reqRecords = []; // 清空请求记录
@@ -254,6 +255,9 @@ export async function handleClearCache(req) {
     }
 
     if (effectiveItems.includes('episodeNum')) globals.episodeNum = getEpisodeIdFloor();
+    if (effectiveItems.includes('commentCache')) {
+      await clearPersistedCommentCache();
+    }
     log("info", `[system] [server] Memory cache cleared successfully`);
 
     // 显式清理仅写选中键，不携带默认收藏或未读取的其他查询数据。
